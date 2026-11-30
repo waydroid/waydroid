@@ -2,15 +2,18 @@
 
 varrun="/run/waydroid-lxc"
 varlib="/var/lib"
-net_link_key="lxc.net.0.link"
-case "$(lxc-info --version)" in [012].*) net_link_key="lxc.network.link" ;; esac
-vnic=$(awk "\$1 == \"$net_link_key\" {print \$3}" /var/lib/waydroid/lxc/waydroid/config)
-: ${vnic:=waydroid0}
+vnic=${2:-}
+if [ -z "$vnic" ]; then
+    net_link_key="lxc.net.0.link"
+    case "$(lxc-info --version)" in [012].*) net_link_key="lxc.network.link" ;; esac
+    vnic=$(awk "\$1 == \"$net_link_key\" {print \$3}" /var/lib/waydroid/lxc/waydroid/config 2>/dev/null)
+    : ${vnic:=waydroid0}
+fi
 
 if [ "$vnic" != "waydroid0" ]; then
     echo "vnic is $vnic, bailing out"
     exit 0
-else 
+else
     echo "vnic is waydroid0"
 fi
 
@@ -125,13 +128,23 @@ add rule ip lxc postrouting ip saddr ${LXC_NETWORK} ip daddr != ${LXC_NETWORK} c
     nft "${NFT_RULESET}"
 }
 
+bridge_has_ports() {
+    for port in "/sys/class/net/${LXC_BRIDGE}"/brif/*; do
+        [ ! -e "$port" ] || return 0
+    done
+    return 1
+}
+
 start() {
     [ "x$USE_LXC_BRIDGE" = "xtrue" ] || { exit 0; }
 
-    [ ! -f "${varrun}/network_up" ] || { echo "waydroid-net is already running"; exit 0; }
-
-    if [ -d /sys/class/net/${LXC_BRIDGE} ]; then
-        stop force || true
+    if [ -d "/sys/class/net/${LXC_BRIDGE}" ]; then
+        [ ! -f "${varrun}/network_up" ] || { echo "waydroid-net is already running"; return 0; }
+        if bridge_has_ports; then
+            echo "Bridge ${LXC_BRIDGE} still has an attached port" >&2
+            return 1
+        fi
+        stop force || return 1
     fi
 
     FAILED=1
@@ -242,9 +255,13 @@ delete table ip6 lxc;"
 stop() {
     [ "x$USE_LXC_BRIDGE" = "xtrue" ] || { exit 0; }
 
-    [ -f "${varrun}/network_up" ] || [ "$1" = "force" ] || { echo "waydroid-net isn't running"; exit 1; }
+    [ -f "${varrun}/network_up" ] || [ "$1" = "force" ] || { echo "waydroid-net isn't running"; return 0; }
 
     if [ -d /sys/class/net/${LXC_BRIDGE} ]; then
+        if bridge_has_ports; then
+            echo "Keeping ${LXC_BRIDGE} while a port is attached"
+            return 0
+        fi
         _ifdown
         if use_nft; then
             stop_nftables
@@ -254,8 +271,7 @@ stop() {
 
         pid=`cat "${varrun}"/dnsmasq.pid 2>/dev/null` && kill -9 $pid
         rm -f "${varrun}"/dnsmasq.pid
-        # if $LXC_BRIDGE has attached interfaces, don't destroy the bridge
-        ls /sys/class/net/${LXC_BRIDGE}/brif/* > /dev/null 2>&1 || ip link delete ${LXC_BRIDGE}
+        ip link delete "${LXC_BRIDGE}" || return 1
     fi
 
     rm -f "${varrun}"/network_up
@@ -272,8 +288,8 @@ case "$1" in
     ;;
 
     restart|reload|force-reload)
-        $0 stop
-        $0 start
+        "$0" stop "$vnic"
+        "$0" start "$vnic"
     ;;
 
     *)

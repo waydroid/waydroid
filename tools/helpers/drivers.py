@@ -1,6 +1,7 @@
 # Copyright 2021 Erfan Abdi
 # SPDX-License-Identifier: GPL-3.0-or-later
 
+import gbinder
 import logging
 import os
 import glob
@@ -40,7 +41,7 @@ def isBinderfsLoaded(args):
 
     return False
 
-def allocBinderNodes(args, binder_dev_nodes):
+def allocBinderNodes(args, binder_dev_nodes, control='/dev/binderfs/binder-control'):
     NRBITS = 8
     TYPEBITS = 8
     SIZEBITS = 14
@@ -58,7 +59,7 @@ def allocBinderNodes(args, binder_dev_nodes):
         return IOC(READ|WRITE, _type, nr, size)
 
     BINDER_CTL_ADD = IOWR(98, 1, 264)
-    with open('/dev/binderfs/binder-control', 'rb') as f:
+    with open(control, 'rb') as f:
         for node in binder_dev_nodes:
             node_struct = struct.pack('256sII', bytes(node, 'utf-8'), 0, 0)
             with suppress(FileExistsError):
@@ -166,6 +167,9 @@ def setupBinderNodes(args):
         if not has_hwbinder:
             raise OSError('Binder node "hwbinder" for waydroid not found')
 
+def device_path(name):
+    return os.path.join("/dev", name)
+
 def loadBinderNodes(args):
     cfg = tools.config.load(args)
     args.BINDER_DRIVER = cfg["waydroid"]["binder"]
@@ -174,3 +178,12 @@ def loadBinderNodes(args):
     # These might not be in cfg on package upgrade
     args.BINDER_PROTOCOL = cfg["waydroid"].get("binder_protocol")
     args.SERVICE_MANAGER_PROTOCOL = cfg["waydroid"].get("service_manager_protocol")
+
+
+def service_manager(args):
+    loadBinderNodes(args)
+    path = device_path(args.BINDER_DRIVER)
+    try:
+        return gbinder.ServiceManager(path, args.SERVICE_MANAGER_PROTOCOL, args.BINDER_PROTOCOL)
+    except TypeError:
+        return gbinder.ServiceManager(path)
