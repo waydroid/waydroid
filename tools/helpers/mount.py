@@ -1,6 +1,7 @@
 # Copyright 2021 Oliver Smith
 # SPDX-License-Identifier: GPL-3.0-or-later
 import os
+import re
 import tools.helpers.run
 from tools.helpers.version import versiontuple, kernel_version
 
@@ -10,15 +11,8 @@ def ismount(folder):
     Ismount() implementation, that works for mount --bind.
     Workaround for: https://bugs.python.org/issue29707
     """
-    folder = os.path.realpath(os.path.realpath(folder))
-    with open("/proc/mounts", "r") as handle:
-        for line in handle:
-            words = line.split()
-            if len(words) >= 2 and words[1] == folder:
-                return True
-            if words[0] == folder:
-                return True
-    return False
+    folder = os.path.realpath(folder)
+    return folder in umount_all_list(folder)
 
 
 def bind(args, source, destination, create_folders=True, umount=False):
@@ -89,11 +83,12 @@ def umount_all_list(prefix, source="/proc/mounts"):
                 raise RuntimeError("Failed to parse line in " + source + ": " +
                                    line)
             mountpoint = words[1]
-            if mountpoint.startswith(prefix):
-                # Remove "\040(deleted)" suffix (#545)
-                deleted_str = r"\040(deleted)"
-                if mountpoint.endswith(deleted_str):
-                    mountpoint = mountpoint[:-len(deleted_str)]
+            # Remove "\040(deleted)" suffix (#545)
+            deleted_str = r"\040(deleted)"
+            if mountpoint.endswith(deleted_str):
+                mountpoint = mountpoint[:-len(deleted_str)]
+            mountpoint = re.sub(r"\\(040|011|012|134)", lambda m: chr(int(m[1], 8)), mountpoint)
+            if mountpoint == prefix or mountpoint.startswith(prefix.rstrip("/") + "/"):
                 ret.append(mountpoint)
     ret.sort(reverse=True)
     return ret

@@ -1,7 +1,6 @@
 # Copyright 2021 Erfan Abdi
 # SPDX-License-Identifier: GPL-3.0-or-later
 import logging
-import threading
 import tools.config
 import tools.helpers.net
 from pathlib import Path
@@ -10,13 +9,11 @@ from tools.interfaces import IUserMonitor
 from tools.interfaces import IPlatform
 from gi.repository import GLib
 
-stopping = False
-
-
-def start(args, session, unlocked_cb=None):
+def start(args, session, unlocked_cb, resources):
 
     apps_dir = Path(session["xdg_data_home"]) / "applications"
-    apps_dir.mkdir(0o700, exist_ok=True)
+    if not args.instance.named:
+        apps_dir.mkdir(0o700, exist_ok=True)
 
     waydroid_user_state_dir = Path(session["waydroid_user_state"])
     waydroid_data_icons_dir = Path(session["waydroid_data"]) / "icons"
@@ -134,12 +131,16 @@ def start(args, session, unlocked_cb=None):
         cfg = tools.config.load(args)
         logging.info("Android with user {} is ready".format(uid))
 
-        user_migration()
-
         if cfg["waydroid"]["auto_adb"] == "True":
             with suppress(RuntimeError):
                 tools.helpers.net.adb_connect(args)
 
+        if args.instance.named:
+            if unlocked_cb:
+                unlocked_cb()
+            return
+
+        user_migration()
         platformService = IPlatform.get_service(args)
         if platformService:
             appsList = platformService.getAppsInfo()
@@ -152,6 +153,8 @@ def start(args, session, unlocked_cb=None):
             unlocked_cb()
 
     def packageStateChanged(mode, packageName, uid):
+        if args.instance.named:
+            return
         platformService = IPlatform.get_service(args)
         if platformService:
             desktop_file_path = apps_dir / f"waydroid.{packageName}.desktop"
@@ -161,21 +164,4 @@ def start(args, session, unlocked_cb=None):
                 appInfo = platformService.getAppInfo(packageName)
                 updateDesktopFile(appInfo)
 
-    def service_thread():
-        while not stopping:
-            IUserMonitor.add_service(args, userUnlocked, packageStateChanged)
-
-    global stopping
-    stopping = False
-    args.user_manager = threading.Thread(target=service_thread)
-    args.user_manager.start()
-
-
-def stop(args):
-    global stopping
-    stopping = True
-    try:
-        if args.userMonitorLoop:
-            args.userMonitorLoop.quit()
-    except AttributeError:
-        logging.debug("UserMonitor service is not even started")
+    IUserMonitor.add_service(args, userUnlocked, packageStateChanged, resources=resources)

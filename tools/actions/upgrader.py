@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import logging
 import os
+from tools.helpers.instance import image_lock
 from tools import helpers
 from tools.helpers.version import versiontuple
 import tools.config
@@ -32,34 +33,31 @@ def migration(args):
         logging.debug("Error during migration: %s", e)
 
 def upgrade(args):
-    get_config(args)
-    status = "STOPPED"
-    if os.path.exists(tools.config.defaults["lxc"] + "/waydroid"):
-        status = helpers.lxc.status(args)
-    if status != "STOPPED":
-        logging.info("Stopping container")
-        try:
-            container = tools.helpers.ipc.DBusContainerService()
-            args.session = container.GetSession()
-            container.Stop(False)
-        except Exception as e:
-            logging.debug(e)
-            tools.actions.container_manager.stop(args)
-    migration(args)
-    helpers.drivers.loadBinderNodes(args)
-    if not args.offline:
-        if args.images_path not in tools.config.defaults["preinstalled_images_paths"]:
-            helpers.images.get(args)
-        else:
-            logging.info("Upgrade refused because Waydroid was configured to load pre-installed image from {}.".format(args.images_path))
-    helpers.drivers.probeAshmemDriver(args)
-    helpers.lxc.setup_host_perms(args)
-    helpers.lxc.set_lxc_config(args)
-    helpers.lxc.make_base_props(args)
-    if status != "STOPPED":
+    if args.instance.named:
+        if not args.offline:
+            raise ValueError("Shared images are upgraded from the default instance. Use upgrade -o to rebuild this instance's base.")
+        with image_lock(exclusive=False):
+            helpers.instance.init_config(args, rebuild_base=True)
+        return
+    container = None
+    with image_lock(exclusive=True):
+        get_config(args)
+        container, args.session = tools.actions.container_manager.stop_for_maintenance(args)
+        migration(args)
+        helpers.drivers.loadBinderNodes(args)
+        if not args.offline:
+            if args.images_path not in tools.config.defaults["preinstalled_images_paths"]:
+                helpers.images.get(args)
+            else:
+                logging.info("Upgrade refused because Waydroid was configured to load pre-installed image from {}.".format(args.images_path))
+        helpers.drivers.probeAshmemDriver(args)
+        helpers.lxc.setup_host_perms(args)
+        helpers.lxc.set_lxc_config(args)
+        helpers.lxc.make_base_props(args)
+    if container is not None and args.session:
         logging.info("Starting container")
         try:
-            container.Start(args.session)
+            container.Start(args.session, timeout=120)
         except Exception as e:
             logging.debug(e)
             logging.error("Failed to restart container. Please do so manually.")
