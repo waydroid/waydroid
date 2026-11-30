@@ -1,7 +1,6 @@
 # Copyright 2021 Erfan Abdi
 # SPDX-License-Identifier: GPL-3.0-or-later
 import logging
-import threading
 from tools.interfaces import IClipboard
 
 try:
@@ -11,9 +10,7 @@ except Exception as e:
     logging.debug(str(e))
     canClip = False
 
-stopping = False
-
-def start(args):
+def start(args, resources):
     def sendClipboardData(value):
         try:
             pyclip.copy(value)
@@ -27,23 +24,7 @@ def start(args):
             logging.debug(str(e))
         return ""
 
-    def service_thread():
-        while not stopping:
-            IClipboard.add_service(args, sendClipboardData, getClipboardData)
-
     if canClip:
-        global stopping
-        stopping = False
-        args.clipboard_manager = threading.Thread(target=service_thread)
-        args.clipboard_manager.start()
+        IClipboard.add_service(args, sendClipboardData, getClipboardData, resources=resources)
     else:
         logging.debug("Skipping clipboard manager service because of missing pyclip package")
-
-def stop(args):
-    global stopping
-    stopping = True
-    try:
-        if args.clipboardLoop:
-            args.clipboardLoop.quit()
-    except AttributeError:
-        logging.debug("Clipboard service is not even started")

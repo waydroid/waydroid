@@ -8,7 +8,6 @@ import shutil
 import signal
 import stat
 import sys
-import time
 import platform
 import gbinder
 import tools.config
@@ -24,23 +23,20 @@ def get_lxc_version(args):
     else:
         return 0
 
-def add_node_entry(nodes, src, dist, mnt_type, options, check):
-    if check and not os.path.exists(src):
-        return False
-    entry = "lxc.mount.entry = "
-    entry += src + " "
-    if dist is None:
-        dist = src[1:]
-    entry += dist + " "
-    entry += mnt_type + " "
-    entry += options
-    nodes.append(entry)
-    return True
+def mount_entry(src, dest, mnt_type="none", options="rbind,create=file 0 0"):
+    def field(value):
+        if any(ch in value for ch in "\r\n\0"):
+            raise ValueError(f"Invalid character in LXC mount path: {value!r}")
+        return value.replace("\\", r"\134").replace(" ", r"\040").replace("\t", r"\011")
+    return f"lxc.mount.entry = {field(src)} {field(dest)} {mnt_type} {options}"
 
 def generate_nodes_lxc_config(args):
     nodes = []
     def make_entry(src, dist=None, mnt_type="none", options="bind,create=file,optional 0 0", check=True):
-        return add_node_entry(nodes, src, dist, mnt_type, options, check)
+        if check and not os.path.exists(src):
+            return False
+        nodes.append(mount_entry(src, src[1:] if dist is None else dist, mnt_type, options))
+        return True
 
     # Necessary dev nodes
     make_entry("tmpfs", "dev", "tmpfs", "nosuid 0 0", False)
@@ -72,9 +68,9 @@ def generate_nodes_lxc_config(args):
         make_entry(n)
 
     # Binder dev nodes
-    make_entry("/dev/" + args.BINDER_DRIVER, "dev/binder", check=False)
-    make_entry("/dev/" + args.VNDBINDER_DRIVER, "dev/vndbinder", check=False)
-    make_entry("/dev/" + args.HWBINDER_DRIVER, "dev/hwbinder", check=False)
+    make_entry(tools.helpers.drivers.device_path(args.BINDER_DRIVER), "dev/binder", check=False)
+    make_entry(tools.helpers.drivers.device_path(args.VNDBINDER_DRIVER), "dev/vndbinder", check=False)
+    make_entry(tools.helpers.drivers.device_path(args.HWBINDER_DRIVER), "dev/hwbinder", check=False)
 
     if args.vendor_type != "MAINLINE":
         if not make_entry("/dev/hwbinder", "dev/host_hwbinder"):
@@ -141,7 +137,7 @@ def get_apparmor_status(args):
     return enabled
 
 def set_lxc_config(args):
-    lxc_path = tools.config.defaults["lxc"] + "/waydroid"
+    lxc_path = os.path.join(args.work, "lxc", args.instance.lxc_name)
     lxc_ver = get_lxc_version(args)
     if lxc_ver == 0:
         raise OSError("LXC is not installed")
@@ -158,69 +154,49 @@ def set_lxc_config(args):
             if lxc_ver >= ver and os.path.exists(snippet):
                 config_snippets.append(snippet)
 
-    command = ["mkdir", "-p", lxc_path]
-    tools.helpers.run.user(args, command)
-    command = ["sh", "-c", "cat {} > \"{}\"".format(' '.join('"{0}"'.format(w) for w in config_snippets), lxc_path + "/config")]
-    tools.helpers.run.user(args, command)
-    command = ["sed", "-i", "s/LXCARCH/{}/".format(platform.machine()), lxc_path + "/config"]
-    tools.helpers.run.user(args, command)
-    post_stop_script = tools.config.tools_src + "/data/scripts/waydroid-post-stop.sh"
-    command = ["sed", "-i", "s#LXCPOSTSTOP#{}#".format(post_stop_script), lxc_path + "/config"]
-    tools.helpers.run.user(args, command)
-    command = ["cp", "-fpr", seccomp_profile, lxc_path + "/waydroid.seccomp"]
-    tools.helpers.run.user(args, command)
+    Path(lxc_path).mkdir(parents=True, exist_ok=True)
+    config = "".join(Path(snippet).read_text() for snippet in config_snippets)
+    substitutions = {
+        "LXCARCH": platform.machine(),
+        "LXCPOSTSTOP": tools.config.tools_src + "/data/scripts/waydroid-post-stop.sh",
+        "LXCCONFDIR": lxc_path,
+        "LXCROOTFS": os.path.join(args.work, "rootfs"),
+        "LXCNAME": args.instance.lxc_name,
+        "LXCMAC": args.instance.mac,
+    }
+    for key, value in substitutions.items():
+        config = config.replace(key, value)
     if get_apparmor_status(args):
-        command = ["sed", "-i", "-E", "/lxc.aa_profile|lxc.apparmor.profile/ s/unconfined/{}/g".format(LXC_APPARMOR_PROFILE), lxc_path + "/config"]
-        tools.helpers.run.user(args, command)
-
+        config = config.replace("= unconfined", "= " + LXC_APPARMOR_PROFILE)
     nodes = generate_nodes_lxc_config(args)
-    config_nodes_tmp_path = args.work + "/config_nodes"
-    with open(config_nodes_tmp_path, "w") as f:
-        f.writelines(node + "\n" for node in nodes)
-    command = ["mv", config_nodes_tmp_path, lxc_path]
-    tools.helpers.run.user(args, command)
+    shutil.copyfile(seccomp_profile, Path(lxc_path, "waydroid.seccomp"))
+    Path(lxc_path, "config_nodes").write_text("".join(node + "\n" for node in nodes))
+    Path(lxc_path, "config_session").touch()
+    Path(lxc_path, "config").write_text(config)
 
-    # Create empty file
-    Path(os.path.join(lxc_path, "config_session")).touch()
 
 def generate_session_lxc_config(args, session):
-    nodes = []
-    def make_entry(src, dist=None, mnt_type="none", options="rbind,create=file 0 0"):
-        if any(x in src for x in ["\n", "\r"]):
-            logging.warning("User-provided mount path contains illegal character: " + src)
-            return False
-        if dist is None and (not os.path.exists(src) or
-                             str(os.stat(src).st_uid) != session["user_id"]):
-            logging.warning("User-provided mount path is not owned by user: " + src)
-            return False
-        return add_node_entry(nodes, src, dist, mnt_type, options, check=False)
-
-    # Make sure XDG_RUNTIME_DIR exists
-    if not make_entry("tmpfs", tools.config.defaults["container_xdg_runtime_dir"], options="create=dir 0 0"):
-        raise OSError("Failed to create XDG_RUNTIME_DIR mount point")
-
     wayland_host_socket = os.path.realpath(os.path.join(session["xdg_runtime_dir"], session["wayland_display"]))
-    # Container-side path: resolving it on the host gives the wrong one.
-    wayland_container_socket = os.path.join(tools.config.defaults["container_xdg_runtime_dir"], tools.config.defaults["container_wayland_display"])
-    if not make_entry(wayland_host_socket, wayland_container_socket[1:]):
-        raise OSError("Failed to bind Wayland socket")
-
-    # Make sure PULSE_RUNTIME_DIR exists
     pulse_host_socket = os.path.join(session["pulse_runtime_path"], "native")
-    pulse_container_socket = os.path.join(tools.config.defaults["container_pulse_runtime_path"], "native")
-    make_entry(pulse_host_socket, pulse_container_socket[1:])
 
-    if not make_entry(session["waydroid_data"], "data", options="rbind 0 0"):
-        raise OSError("Failed to bind userdata")
+    runtime_dir = tools.config.defaults["container_xdg_runtime_dir"]
+    wayland_dest = os.path.join(runtime_dir, tools.config.defaults["container_wayland_display"])
+    nodes = [mount_entry("tmpfs", runtime_dir, options="create=dir 0 0"),
+             mount_entry(wayland_host_socket, wayland_dest[1:])]
+    if os.path.exists(pulse_host_socket):
+        pulse_dest = os.path.join(tools.config.defaults["container_pulse_runtime_path"], "native")
+        nodes.append(mount_entry(pulse_host_socket, pulse_dest[1:]))
 
-    lxc_path = tools.config.defaults["lxc"] + "/waydroid"
-    config_nodes_tmp_path = args.work + "/config_session"
-    with open(config_nodes_tmp_path, "w") as f:
-        f.writelines(node + "\n" for node in nodes)
-    command = ["mv", config_nodes_tmp_path, lxc_path]
-    tools.helpers.run.user(args, command)
+    nodes.append(mount_entry(session["waydroid_data"], "data", options="rbind 0 0"))
+
+    directory = Path(args.work, "lxc", args.instance.lxc_name)
+    (directory / "config_session").write_text("".join(node + "\n" for node in nodes))
+
 
 def make_base_props(args):
+    cfg = tools.config.load(args)
+    settings = cfg["waydroid"]
+
     def find_hal(hardware):
         hardware_props = [
             "ro.hardware." + hardware,
@@ -238,7 +214,7 @@ def make_base_props(args):
         return ""
 
     def find_hidl(intf):
-        if args.vendor_type == "MAINLINE":
+        if settings["vendor_type"] == "MAINLINE":
             return False
 
         try:
@@ -248,7 +224,7 @@ def make_base_props(args):
             return False
 
     def find_aidl(intf):
-        if args.vendor_type == "MAINLINE":
+        if settings["vendor_type"] == "MAINLINE":
             return False
 
         try:
@@ -317,7 +293,7 @@ def make_base_props(args):
         if camera != "":
             props.append("ro.hardware.camera=" + camera)
         else:
-            if args.vendor_type == "MAINLINE":
+            if settings["vendor_type"] == "MAINLINE":
                 props.append("ro.hardware.camera=v4l2")
 
     opengles = tools.helpers.props.host_get(args, "ro.opengles.version")
@@ -330,15 +306,16 @@ def make_base_props(args):
     for k, v in tools.helpers.props.host_list(args, "ro.vendor.arm.egl.").items():
         props.append(k + "=" + v)
 
-    if args.images_path not in tools.config.defaults["preinstalled_images_paths"]:
-        props.append("waydroid.system_ota=" + args.system_ota)
-        props.append("waydroid.vendor_ota=" + args.vendor_ota)
+    if (not args.instance.named and settings["images_path"] not in tools.config.defaults["preinstalled_images_paths"]
+            and settings.get("system_ota") and settings.get("vendor_ota")):
+        props.append("waydroid.system_ota=" + settings["system_ota"])
+        props.append("waydroid.vendor_ota=" + settings["vendor_ota"])
     else:
         props.append("waydroid.updater.disabled=true")
 
     props.append("waydroid.tools_version=" + tools.config.version)
 
-    if args.vendor_type == "MAINLINE":
+    if settings["vendor_type"] == "MAINLINE":
         props.append("ro.vndk.lite=true")
 
     for product in ["brand", "device", "manufacturer", "model", "name"]:
@@ -359,7 +336,6 @@ def make_base_props(args):
         props.append("ro.build.fingerprint=" + prop_fp)
 
     # now append/override with values in [properties] section of waydroid.cfg
-    cfg = tools.config.load(args)
     for k, v in cfg["properties"].items():
         for idx, elem in enumerate(props):
             if (k+"=") in elem:
@@ -367,7 +343,8 @@ def make_base_props(args):
         props.append(k+"="+v)
 
     with open(args.work + "/waydroid_base.prop", "w") as f:
-        f.writelines(prop + "\n" for prop in props)
+        for prop in props:
+            f.write(prop + "\n")
 
 
 def setup_host_perms(args):
@@ -398,47 +375,64 @@ def setup_host_perms(args):
     for filename in copy_list:
         shutil.copy(filename, tools.config.defaults["host_perms"])
 
-def status(args):
-    command = ["lxc-info", "-P", tools.config.defaults["lxc"], "-n", "waydroid", "-sH"]
-    try:
-        return tools.helpers.run.user(args, command, output_return=True).strip()
-    except Exception:
-        logging.info("Couldn't get LXC status. Assuming STOPPED.")
-        return "STOPPED"
+def config_value(config_path, keys, default):
+    result = default
+    with suppress(OSError):
+        for raw in Path(config_path).read_text(errors="surrogateescape").splitlines():
+            line = raw.lstrip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, _, value = line.partition("=")
+            if key.strip() in keys:
+                result = value.strip()
+    return result
 
-def wait_for_running(args):
-    lxc_status = status(args)
-    timeout = 10
-    while lxc_status != "RUNNING" and timeout > 0:
-        lxc_status = status(args)
-        logging.info(
-            "waiting {} seconds for container to start...".format(timeout))
-        timeout = timeout - 1
-        time.sleep(1)
-    if lxc_status != "RUNNING":
-        raise OSError("container failed to start")
+
+def container_state(work, instance):
+    if not Path(work, "lxc", instance.lxc_name, "config").exists():
+        return "STOPPED"
+    command = ["lxc-info", "-P", os.path.join(work, "lxc"), "-n", instance.lxc_name, "-sH"]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, errors="replace", timeout=5)
+        if result.returncode == 0 and result.stdout.strip():
+            return result.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    logging.info("Couldn't get LXC status. Assuming STOPPED.")
+    return "STOPPED"
+
+
+def status(args):
+    return container_state(args.work, args.instance)
+
+
+def wait_for_state(args, state):
+    tools.helpers.run.user(args, ["lxc-wait", "-P", os.path.join(args.work, "lxc"),
+                                  "-n", args.instance.lxc_name, "-s", state, "-t", "10"])
+
 
 def start(args):
-    command = ["lxc-start", "-P", tools.config.defaults["lxc"],
-               "-F", "-n", "waydroid", "--", "/init"]
-    tools.helpers.run.user(args, command, output="background")
-    wait_for_running(args)
-    # Workaround lxc-start changing stdout/stderr permissions to 700
-    with suppress(OSError):
-        os.chmod(args.log, 0o666)
+    command = ["lxc-start", "-P", os.path.join(args.work, "lxc"),
+               "-d", "-n", args.instance.lxc_name, "-o", os.path.join(args.work, "lxc-start.log"),
+               "--", "/init"]
+    tools.helpers.run.user(args, command)
+    wait_for_state(args, "RUNNING")
+
 
 def stop(args):
     command = ["lxc-stop", "-P",
-               tools.config.defaults["lxc"], "-n", "waydroid", "-k"]
+               os.path.join(args.work, "lxc"), "-n", args.instance.lxc_name, "-k"]
     tools.helpers.run.user(args, command)
 
+
 def freeze(args):
-    command = ["lxc-freeze", "-P", tools.config.defaults["lxc"], "-n", "waydroid"]
+    command = ["lxc-freeze", "-P", os.path.join(args.work, "lxc"), "-n", args.instance.lxc_name]
     tools.helpers.run.user(args, command)
+
 
 def unfreeze(args):
     command = ["lxc-unfreeze", "-P",
-               tools.config.defaults["lxc"], "-n", "waydroid"]
+               os.path.join(args.work, "lxc"), "-n", args.instance.lxc_name]
     tools.helpers.run.user(args, command)
 
 ANDROID_ENV = {
@@ -456,8 +450,8 @@ ANDROID_ENV = {
 def android_env_attach_options(args):
     local_env = ANDROID_ENV.copy()
     # Include CLASSPATH env that was generated by Android
-    command = ["lxc-attach", "-P", tools.config.defaults["lxc"],
-               "-n", "waydroid", "--clear-env", "--",
+    command = ["lxc-attach", "-P", os.path.join(args.work, "lxc"),
+               "-n", args.instance.lxc_name, "--clear-env", "--",
                "/system/bin/cat" ,"/data/system/environ/classpath"]
     allowed = ["CLASSPATH", "SYSTEMSERVER"]
     with suppress(Exception):
@@ -478,8 +472,8 @@ def shell(args):
     elif state != "RUNNING":
         logging.error("WayDroid container is {}".format(state))
         return
-    command = ["lxc-attach", "-P", tools.config.defaults["lxc"],
-               "-n", "waydroid", "--clear-env"]
+    command = ["lxc-attach", "-P", os.path.join(args.work, "lxc"),
+               "-n", args.instance.lxc_name, "--clear-env"]
     command.extend(android_env_attach_options(args))
     if args.uid is not None:
         command.append("--uid="+str(args.uid))

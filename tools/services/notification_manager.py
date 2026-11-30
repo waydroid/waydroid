@@ -1,17 +1,10 @@
 # Copyright 2025 Alessandro Astone
 # SPDX-License-Identifier: GPL-3.0-or-later
 import logging
-import os
-import threading
-import tools.config
 from tools.interfaces import INotifications
-from gi.repository import GLib
 import dbus
 
-stopping = False
-bus_signals = []
-
-def start(args, session):
+def start(args, session, resources):
 
     def onListenerDeath(listener):
         listeners.remove(listener)
@@ -66,10 +59,6 @@ def start(args, session):
         for listener in listeners:
             listener.onActionInvoked(int(notification_id), str(action_id), str(token))
 
-    def service_thread():
-        while not stopping:
-            INotifications.add_service(args, registerListener, notify, closeNotification)
-
     try:
         dbus_proxy = dbus.Interface(dbus.SessionBus().get_object("org.freedesktop.Notifications", "/org/freedesktop/Notifications"),
                                     "org.freedesktop.Notifications")
@@ -78,22 +67,7 @@ def start(args, session):
         return
 
     listeners = []
-    pending_tokens = dict()
-    bus_signals.append(dbus_proxy.connect_to_signal("ActivationToken", onActivationToken))
-    bus_signals.append(dbus_proxy.connect_to_signal("ActionInvoked", onActionInvoked))
-
-    global stopping
-    stopping = False
-    args.notification_manager = threading.Thread(target=service_thread)
-    args.notification_manager.start()
-
-def stop(args):
-    global stopping
-    stopping = True
-    for signal in bus_signals:
-        signal.remove()
-    try:
-        if args.notificationLoop:
-            args.notificationLoop.quit()
-    except AttributeError:
-        logging.debug("NotificationManager service is not even started")
+    pending_tokens = {}
+    resources.callback(dbus_proxy.connect_to_signal("ActivationToken", onActivationToken).remove)
+    resources.callback(dbus_proxy.connect_to_signal("ActionInvoked", onActionInvoked).remove)
+    INotifications.add_service(args, registerListener, notify, closeNotification, resources=resources)

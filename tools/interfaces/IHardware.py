@@ -1,7 +1,5 @@
-import gbinder
 import logging
-from tools import helpers
-from gi.repository import GLib
+from tools.interfaces import binder_service
 
 
 INTERFACE = "lineageos.waydroid.IHardware"
@@ -15,18 +13,8 @@ TRANSACTION_upgrade = 5
 TRANSACTION_upgrade2 = 6
 TRANSACTION_shutdownRequest = 7
 
-def add_service(args, enableNFC, enableBluetooth, suspend, reboot, upgrade, shutdownRequest):
-    helpers.drivers.loadBinderNodes(args)
-    try:
-        serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER, args.SERVICE_MANAGER_PROTOCOL, args.BINDER_PROTOCOL)
-    except TypeError:
-        serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER)
-
-    def response_handler(req, code, flags):
-        logging.debug(
-            "{}: Received transaction: {}".format(SERVICE_NAME, code))
-        reader = req.init_reader()
-        local_response = response.new_reply()
+def add_service(args, enableNFC, enableBluetooth, suspend, reboot, upgrade, shutdownRequest, *, resources, stopping):
+    def response_handler(reader, code, local_response):
         if code == TRANSACTION_enableNFC:
             status, arg1 = reader.read_int32()
             ret = enableNFC(arg1 != 0)
@@ -43,19 +31,17 @@ def add_service(args, enableNFC, enableBluetooth, suspend, reboot, upgrade, shut
         elif code == TRANSACTION_reboot:
             reboot()
             local_response.append_int32(0)
-        elif code == TRANSACTION_upgrade:
-            arg1 = reader.read_string16()
-            status, arg2 = reader.read_int32()
-            arg3 = reader.read_string16()
-            status, arg4 = reader.read_int32()
-            upgrade(arg1, arg2, arg3, arg4)
-            local_response.append_int32(0)
-        elif code == TRANSACTION_upgrade2:
-            arg1 = reader.read_string16()
-            status, arg2 = reader.read_int64()
-            arg3 = reader.read_string16()
-            status, arg4 = reader.read_int64()
-            upgrade(arg1, arg2, arg3, arg4)
+        elif code in (TRANSACTION_upgrade, TRANSACTION_upgrade2):
+            read_time = reader.read_int64 if code == TRANSACTION_upgrade2 else reader.read_int32
+            system_zip = reader.read_string16()
+            _, system_time = read_time()
+            vendor_zip = reader.read_string16()
+            _, vendor_time = read_time()
+            try:
+                upgrade(system_zip, system_time, vendor_zip, vendor_time)
+            except Exception:
+                logging.exception("Image update rejected or failed for %s", args.instance.lxc_name)
+                return None, -1
             local_response.append_int32(0)
         elif code == TRANSACTION_shutdownRequest:
             arg1 = reader.read_string16()
@@ -66,22 +52,4 @@ def add_service(args, enableNFC, enableBluetooth, suspend, reboot, upgrade, shut
 
         return local_response, 0
 
-    def binder_presence():
-        if serviceManager.is_present():
-            status = serviceManager.add_service_sync(SERVICE_NAME, response)
-
-            if status:
-                logging.error("Failed to add service {}: {}".format(
-                    SERVICE_NAME, status))
-                args.hardwareLoop.quit()
-
-    response = serviceManager.new_local_object(INTERFACE, response_handler)
-    args.hardwareLoop = GLib.MainLoop()
-    binder_presence()
-    status = serviceManager.add_presence_handler(binder_presence)
-    if status:
-        args.hardwareLoop.run()
-        serviceManager.remove_handler(status)
-        del serviceManager
-    else:
-        logging.error("Failed to add presence handler: {}".format(status))
+    binder_service.publish(args, INTERFACE, SERVICE_NAME, response_handler, resources, stopping=stopping)

@@ -1,6 +1,7 @@
 # Copyright 2021 Oliver Smith
 # SPDX-License-Identifier: GPL-3.0-or-later
 # PYTHON_ARGCOMPLETE_OK
+import copy
 import sys
 import logging
 import os
@@ -11,16 +12,29 @@ import dbus.exceptions
 
 from . import actions
 from . import config
+from .config.instance import Instance
 from . import helpers
 from .helpers import logging as tools_logging
 
 def prep_args(args):
     args.cache = {}
-    args.work = config.defaults["work"]
-    args.config = args.work + "/waydroid.cfg"
-    args.log = args.work + "/waydroid.log"
+    args.log = config.defaults["work"] + "/waydroid.log"
     args.sudo_timer = True
     args.timeout = 1800
+    uid = os.getuid()
+    name = getattr(args, "instance", "default")
+    if uid == 0:
+        env_uid = os.environ.get("SUDO_UID", os.environ.get("PKEXEC_UID"))
+        if env_uid is not None:
+            uid = int(env_uid)
+        elif name != "default":
+            owner = helpers.instance.owner_uid(name)
+            if owner is not None:
+                uid = owner
+    args.caller_uid = uid
+    args.instance = Instance(name, uid)
+    args.work = args.instance.workdir(config.defaults["work"])
+    args.config = args.work + "/waydroid.cfg"
 
 def main():
     def actionNeedRoot(action):
@@ -35,7 +49,7 @@ def main():
         args = helpers.arguments()
         prep_args(args)
 
-        if os.geteuid() == 0:
+        if os.geteuid() == 0 and not args.instance.named:
             if not os.path.exists(args.work):
                 os.mkdir(args.work)
         elif not os.path.exists(args.log):
@@ -50,7 +64,7 @@ def main():
             args.action = "first-launch"
 
         if not actions.initializer.is_initialized(args) and \
-                args.action not in ("init", "container", "first-launch", "log", "bugreport"):
+                args.action not in ("init", "container", "first-launch", "log", "bugreport", "instance"):
             print('Waydroid is not initialized, run "waydroid init"')
             return 0
 
@@ -63,6 +77,31 @@ def main():
         elif args.action == "upgrade":
             actionNeedRoot(args.action)
             actions.upgrade(args)
+        elif args.action == "instance":
+            if args.subaction == "list":
+                for name, state in helpers.ipc.DBusContainerService().ListInstances():
+                    print(f"{name}\t{state}")
+            else:
+                actionNeedRoot(f"instance {args.subaction}")
+                if args.subaction == "create":
+                    if not actions.initializer.is_initialized(args):
+                        print('Waydroid is not initialized, run "waydroid init"')
+                        return 0
+                    owner = args.caller_uid
+                else:
+                    owner = helpers.instance.owner_uid(args.name)
+                    if owner is None:
+                        raise ValueError(f"Instance does not exist: {args.name}")
+                instance = Instance(args.name, owner)
+                target = copy.copy(args)
+                target.instance = instance
+                target.work = instance.workdir(config.defaults["work"])
+                target.config = os.path.join(target.work, "waydroid.cfg")
+                if args.subaction == "create":
+                    with helpers.instance.image_lock(exclusive=False):
+                        helpers.instance.create(target)
+                else:
+                    helpers.instance.remove(target, instance)
         elif args.action == "session":
             if args.subaction == "start":
                 actions.session_manager.start(args)
@@ -76,7 +115,10 @@ def main():
             if args.subaction == "start":
                 actions.container_manager.start(args)
             elif args.subaction == "stop":
-                actions.container_manager.stop(args)
+                if dbus.SystemBus().name_has_owner("id.waydro.Container"):
+                    helpers.ipc.DBusContainerService().Stop(True)
+                else:
+                    actions.container_manager.stop(args)
             elif args.subaction == "restart":
                 actions.container_manager.restart(args)
             elif args.subaction == "freeze":
@@ -148,12 +190,21 @@ def main():
     except KeyboardInterrupt:
         print("\nAborted.")
         return 1
+    except helpers.ipc.SessionStoppedError as e:
+        logging.error(str(e))
+        return 0
     except Exception as e:
         # Dump log to stdout when args (and therefore logging) init failed
         if not args:
             logging.getLogger().setLevel(logging.DEBUG)
 
-        logging.info("ERROR: " + str(e))
+        message = str(e)
+        if isinstance(e, dbus.DBusException) and (e.get_dbus_name() or "").startswith("org.freedesktop.DBus.Python."):
+            lines = (e.get_dbus_message() or "").splitlines()
+            if lines:
+                message = lines[-1]
+
+        logging.info("ERROR: " + message)
         logging.info("See also: <https://github.com/waydroid>")
         logging.debug(traceback.format_exc())
 

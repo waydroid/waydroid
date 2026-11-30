@@ -12,12 +12,12 @@ def print_status(args):
         print("Vendor type:\t" + cfg["waydroid"]["vendor_type"])
 
     try:
-        session = tools.helpers.ipc.DBusContainerService().GetSession()
+        session = tools.helpers.ipc.DBusContainerService(instance=args.instance).GetSession()
         if session:
             print("Session:\tRUNNING")
             print("Container:\t" + session["state"])
             print("Vendor type:\t" + cfg["waydroid"]["vendor_type"])
-            print("IP address:\t" + (tools.helpers.net.get_device_ip_address() or "UNKNOWN"))
+            print("IP address:\t" + (tools.helpers.net.get_device_ip_address(args) or "UNKNOWN"))
             print("Session user:\t{}({})".format(session["user_name"], session["user_id"]))
             print("Wayland display:\t" + session["wayland_display"])
         else:

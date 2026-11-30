@@ -12,40 +12,25 @@ from tools.interfaces import IStatusBarService
 import dbus
 
 def install(args):
-    try:
-        tools.helpers.ipc.DBusSessionService()
-
-        cm = tools.helpers.ipc.DBusContainerService()
-        session = cm.GetSession()
-        if session["state"] == "FROZEN":
-            cm.Unfreeze()
-
-        tmp_dir = tools.config.session_defaults["waydroid_data"] + "/waydroid_tmp"
+    with tools.helpers.ipc.running_session(args) as session:
+        tmp_dir = os.path.join(session["waydroid_data"], "waydroid_tmp")
         if not os.path.exists(tmp_dir):
             os.makedirs(tmp_dir)
 
-        shutil.copyfile(args.PACKAGE, tmp_dir + "/base.apk")
-        platformService = IPlatform.get_service(args)
-        if platformService:
-            platformService.installApp("/data/waydroid_tmp/base.apk")
-        else:
-            logging.error("Failed to access IPlatform service")
-        os.remove(tmp_dir + "/base.apk")
+        apk_path = os.path.join(tmp_dir, "base.apk")
+        shutil.copyfile(args.PACKAGE, apk_path)
+        try:
+            platformService = IPlatform.get_service(args)
+            if platformService:
+                platformService.installApp("/data/waydroid_tmp/base.apk")
+            else:
+                logging.error("Failed to access IPlatform service")
+        finally:
+            os.remove(apk_path)
 
-        if session["state"] == "FROZEN":
-            cm.Freeze()
-    except (dbus.DBusException, KeyError):
-        logging.error("WayDroid session is stopped")
 
 def remove(args):
-    try:
-        tools.helpers.ipc.DBusSessionService()
-
-        cm = tools.helpers.ipc.DBusContainerService()
-        session = cm.GetSession()
-        if session["state"] == "FROZEN":
-            cm.Unfreeze()
-
+    with tools.helpers.ipc.running_session(args):
         platformService = IPlatform.get_service(args)
         if platformService:
             ret = platformService.removeApp(args.PACKAGE)
@@ -54,22 +39,19 @@ def remove(args):
         else:
             logging.error("Failed to access IPlatform service")
 
-        if session["state"] == "FROZEN":
-            cm.Freeze()
-    except dbus.DBusException:
-        logging.error("WayDroid session is stopped")
 
 def maybeLaunchLater(args, launchNow):
     try:
-        tools.helpers.ipc.DBusSessionService()
-        try:
-            tools.helpers.ipc.DBusContainerService().Unfreeze()
-        except Exception:
-            logging.error("Failed to unfreeze container. Trying to launch anyways...")
-        launchNow()
-    except dbus.DBusException:
-        logging.error("Starting waydroid session")
+        tools.helpers.ipc.DBusSessionService(instance=args.instance)
+    except dbus.DBusException as exc:
+        if exc.get_dbus_name() not in tools.helpers.ipc.UNAVAILABLE:
+            raise
+        logging.info("Starting Waydroid session %s", args.instance.name)
         tools.actions.session_manager.start(args, launchNow, background=False)
+        return
+    tools.helpers.ipc.DBusContainerService(instance=args.instance).Unfreeze()
+    launchNow()
+
 
 def launch(args):
     def justLaunch():
@@ -90,14 +72,7 @@ def launch(args):
     maybeLaunchLater(args, justLaunch)
 
 def list(args):
-    try:
-        tools.helpers.ipc.DBusSessionService()
-
-        cm = tools.helpers.ipc.DBusContainerService()
-        session = cm.GetSession()
-        if session["state"] == "FROZEN":
-            cm.Unfreeze()
-
+    with tools.helpers.ipc.running_session(args):
         platformService = IPlatform.get_service(args)
         if platformService:
             appsList = platformService.getAppsInfo()
@@ -110,10 +85,6 @@ def list(args):
         else:
             logging.error("Failed to access IPlatform service")
 
-        if session["state"] == "FROZEN":
-            cm.Freeze()
-    except dbus.DBusException:
-        logging.error("WayDroid session is stopped")
 
 def showFullUI(args):
     def justShow():
