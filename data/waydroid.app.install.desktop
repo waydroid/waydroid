@@ -1,6 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=Install in Waydroid
+Name[sv]=Installera i Waydroid
 Name[ru]=Установить в Waydroid
 NoDisplay=true
 MimeType=application/vnd.android.package-archive
