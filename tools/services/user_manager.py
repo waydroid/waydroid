@@ -128,6 +128,11 @@ def start(args, session, unlocked_cb=None):
         desktop_file.set_string("Desktop Action app-settings", "Exec", f"waydroid app intent android.settings.APPLICATION_DETAILS_SETTINGS package:{packageName}")
         desktop_file.set_string("Desktop Action app-settings", "Icon", str(waydroid_data_icons_dir / "com.android.settings.png"))
 
+        # Rewriting an identical file makes some launchers (e.g. Lomiri) drop
+        # the entry and add it back, so apps blink out on every session start.
+        with suppress(OSError):
+            if desktop_file_path.read_text() == desktop_file.to_data()[0]:
+                return
         desktop_file.save_to_file(str(desktop_file_path))
 
     def userUnlocked(uid):
