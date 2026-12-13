@@ -100,6 +100,8 @@ def set_permissions(args, perm_list=None, mode="777"):
         perm_list.extend(glob.glob("/dev/video*"))
         # DMA-BUF Heaps
         perm_list.extend(glob.glob("/dev/dma_heap/*"))
+        # Controllers, bind mounted by the session config
+        perm_list.extend(helpers.lxc.get_controller_event_nodes())
 
     for path in perm_list:
         chmod(path, mode)

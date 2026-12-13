@@ -24,6 +24,18 @@ def get_lxc_version(args):
     else:
         return 0
 
+def get_controller_event_nodes():
+    """Return the evdev nodes of connected game controllers.
+
+    udev tags the evdev node of joysticks and gamepads with an
+    "-event-joystick" symlink, so keyboards, mice and touchpads are left out.
+    """
+    nodes = set()
+    for pattern in ("/dev/input/by-id/*-event-joystick",
+                    "/dev/input/by-path/*-event-joystick"):
+        nodes.update(os.path.realpath(n) for n in glob.glob(pattern))
+    return nodes
+
 def add_node_entry(nodes, src, dist, mnt_type, options, check):
     if check and not os.path.exists(src):
         return False
@@ -212,6 +224,13 @@ def generate_session_lxc_config(args, session):
 
     if not make_entry(session["waydroid_data"], "data", options="rbind 0 0"):
         raise OSError("Failed to bind userdata")
+
+    # Controllers that are already connected when the session starts. Android
+    # only creates /dev/input nodes from uevents, so devices that were present
+    # before the container booted would otherwise never be seen. Pass their
+    # evdev nodes through like camera device nodes.
+    for node in get_controller_event_nodes():
+        make_entry(node, node[1:], options="rbind,create=file,optional 0 0")
 
     lxc_path = tools.config.defaults["lxc"] + "/waydroid"
     config_nodes_tmp_path = args.work + "/config_session"
