@@ -5,12 +5,14 @@ import logging
 import os
 import glob
 import signal
+import threading
 import tools.config
 from contextlib import suppress
 from shutil import which
 from tools import helpers
 from tools import services
 from tools import actions
+from tools.interfaces import IPlatform
 import dbus
 import dbus.service
 import dbus.exceptions
@@ -100,8 +102,6 @@ def set_permissions(args, perm_list=None, mode="777"):
         perm_list.extend(glob.glob("/dev/video*"))
         # DMA-BUF Heaps
         perm_list.extend(glob.glob("/dev/dma_heap/*"))
-        # Controllers, bind mounted by the session config
-        perm_list.extend(helpers.lxc.get_controller_event_nodes())
 
     for path in perm_list:
         chmod(path, mode)
@@ -151,6 +151,13 @@ def prepare_drivers_once(args):
         "/dev/" + args.HWBINDER_DRIVER
     ], "666")
     prepared_drivers = True
+
+def add_controller_nodes(args):
+    # Android is only ready to enumerate controllers once the system server
+    # (and with it the input stack) is up. Adding the nodes earlier breaks
+    # keyboard and mouse input.
+    if IPlatform.get_service(args):
+        helpers.lxc.create_controller_nodes(args)
 
 def do_start(args, session):
     if not actions.initializer.is_initialized(args):
@@ -221,6 +228,11 @@ def do_start(args, session):
     services.hardware_manager.start(args)
 
     args.session = session
+
+    # Controllers connected before boot are not seen by Android; add them once
+    # the system server is up instead of at container startup.
+    threading.Thread(target=add_controller_nodes, args=(args,),
+                     daemon=True).start()
 
 def stop(args, quit_session=True):
     if not actions.initializer.is_initialized(args):

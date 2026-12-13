@@ -36,6 +36,26 @@ def get_controller_event_nodes():
         nodes.update(os.path.realpath(n) for n in glob.glob(pattern))
     return nodes
 
+def create_controller_nodes(args):
+    """Add the connected controllers to the container's /dev/input.
+
+    Android only creates input device nodes from uevents received inside the
+    container, so controllers that were already connected are never seen.
+    The nodes have to be added once Android's input stack is up; creating them
+    at container startup makes the virtual keyboard and mouse stop working.
+    """
+    for node in get_controller_event_nodes():
+        try:
+            st = os.stat(node)
+        except OSError:
+            continue
+        command = ["lxc-attach", "-P", tools.config.defaults["lxc"],
+                   "-n", "waydroid", "--clear-env", "--",
+                   "/system/bin/sh", "-c",
+                   "mkdir -p /dev/input && /system/bin/mknod -m 666 /dev/input/{} c {} {}".format(
+                       os.path.basename(node), os.major(st.st_rdev), os.minor(st.st_rdev))]
+        tools.helpers.run.user(args, command, check=False)
+
 def add_node_entry(nodes, src, dist, mnt_type, options, check):
     if check and not os.path.exists(src):
         return False
@@ -224,13 +244,6 @@ def generate_session_lxc_config(args, session):
 
     if not make_entry(session["waydroid_data"], "data", options="rbind 0 0"):
         raise OSError("Failed to bind userdata")
-
-    # Controllers that are already connected when the session starts. Android
-    # only creates /dev/input nodes from uevents, so devices that were present
-    # before the container booted would otherwise never be seen. Pass their
-    # evdev nodes through like camera device nodes.
-    for node in get_controller_event_nodes():
-        make_entry(node, node[1:], options="rbind,create=file,optional 0 0")
 
     lxc_path = tools.config.defaults["lxc"] + "/waydroid"
     config_nodes_tmp_path = args.work + "/config_session"
