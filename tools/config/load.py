@@ -8,6 +8,7 @@ import tools.config
 
 def load(args):
     cfg = configparser.ConfigParser()
+    cfg.optionxform = str
     if os.path.isfile(args.config):
         cfg.read(args.config)
 
