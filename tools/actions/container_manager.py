@@ -158,6 +158,7 @@ def do_start(args, session):
         raise RuntimeError("Already tracking a session")
 
     prepare_drivers_once(args)
+    helpers.lxc.refresh_device_config(args)
 
     logging.info("Starting up container for a new session")
 
