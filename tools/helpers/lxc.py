@@ -173,15 +173,33 @@ def set_lxc_config(args):
         command = ["sed", "-i", "-E", "/lxc.aa_profile|lxc.apparmor.profile/ s/unconfined/{}/g".format(LXC_APPARMOR_PROFILE), lxc_path + "/config"]
         tools.helpers.run.user(args, command)
 
-    nodes = generate_nodes_lxc_config(args)
-    config_nodes_tmp_path = args.work + "/config_nodes"
-    with open(config_nodes_tmp_path, "w") as f:
-        f.writelines(node + "\n" for node in nodes)
-    command = ["mv", config_nodes_tmp_path, lxc_path]
-    tools.helpers.run.user(args, command)
+    write_nodes_lxc_config(args, generate_nodes_lxc_config(args))
 
     # Create empty file
     Path(os.path.join(lxc_path, "config_session")).touch()
+
+def write_nodes_lxc_config(args, nodes):
+    config_nodes_tmp_path = args.work + "/config_nodes"
+    with open(config_nodes_tmp_path, "w") as f:
+        f.writelines(node + "\n" for node in nodes)
+    command = ["mv", config_nodes_tmp_path, tools.config.defaults["lxc"] + "/waydroid"]
+    tools.helpers.run.user(args, command)
+
+def refresh_device_config(args):
+    cfg = tools.config.load(args)["waydroid"]
+    args.vendor_type = cfg["vendor_type"]
+    nodes = generate_nodes_lxc_config(args)
+    with open(tools.config.defaults["lxc"] + "/waydroid/config_nodes") as f:
+        if f.read().splitlines() == nodes:
+            return
+    logging.info("Host device nodes changed, regenerating container config")
+    args.images_path = cfg["images_path"]
+    args.system_ota = cfg["system_ota"]
+    args.vendor_ota = cfg["vendor_ota"]
+    # Keep the version so a pending upgrade still runs its migrations
+    base_prop = args.work + "/waydroid_base.prop"
+    make_base_props(args, tools.helpers.props.file_get(args, base_prop, "waydroid.tools_version"))
+    write_nodes_lxc_config(args, nodes)
 
 def generate_session_lxc_config(args, session):
     nodes = []
@@ -220,7 +238,7 @@ def generate_session_lxc_config(args, session):
     command = ["mv", config_nodes_tmp_path, lxc_path]
     tools.helpers.run.user(args, command)
 
-def make_base_props(args):
+def make_base_props(args, tools_version=tools.config.version):
     def find_hal(hardware):
         hardware_props = [
             "ro.hardware." + hardware,
@@ -336,7 +354,7 @@ def make_base_props(args):
     else:
         props.append("waydroid.updater.disabled=true")
 
-    props.append("waydroid.tools_version=" + tools.config.version)
+    props.append("waydroid.tools_version=" + tools_version)
 
     if args.vendor_type == "MAINLINE":
         props.append("ro.vndk.lite=true")
