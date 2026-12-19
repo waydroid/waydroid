@@ -8,7 +8,9 @@
   <vendor_url>https://waydro.id</vendor_url>
   <action id="id.waydro.Initializer.Init">
     <description>Waydroid Initialization</description>
+    <description xml:lang="sv">Initiering av Waydroid</description>
     <message>Initialize Waydroid with user-provided OTA channels. Do you trust the source?</message>
+    <message xml:lang="sv">Initiera Waydroid med OTA-kanaler som du har angett. Litar du på källan?</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
