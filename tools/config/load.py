@@ -6,10 +6,11 @@ import os
 import tools.config
 
 
-def load(args):
+def load(args, path=None):
     cfg = configparser.ConfigParser()
-    if os.path.isfile(args.config):
-        cfg.read(args.config)
+    cfg_path = args.config if path is None else path
+    if os.path.isfile(cfg_path):
+        cfg.read(cfg_path)
 
     if "waydroid" not in cfg:
         cfg["waydroid"] = {}

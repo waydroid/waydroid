@@ -1,15 +1,15 @@
+import logging
+import os
 from tools import helpers
 import tools.config
-import logging
 
 # Call me with rootfs mounted!
 def set_aidl_version(args):
     cfg = tools.config.load(args)
+    build_prop = os.path.join(args.work, "rootfs", "system", "build.prop")
     android_api = 0
     try:
-        android_api = int(helpers.props.file_get(args,
-                tools.config.defaults["rootfs"] + "/system/build.prop",
-                "ro.build.version.sdk"))
+        android_api = int(helpers.props.file_get(args, build_prop, "ro.build.version.sdk"))
     except Exception as e:
         logging.error("Failed to parse android version from system.img: %s", e)
 

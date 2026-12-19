@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import logging
 import os
+from tools.helpers.instance import image_lock
 from tools import helpers
 import tools.config
 import stat
@@ -17,7 +18,9 @@ import argparse
 from gi.repository import GLib
 
 def is_initialized(args):
-    return os.path.isfile(args.config) and os.path.isdir(tools.config.defaults["rootfs"])
+    base_work = tools.config.defaults["work"]
+    base_config = os.path.join(base_work, "waydroid.cfg") if args.instance.named else args.config
+    return os.path.isfile(base_config) and os.path.isdir(os.path.join(base_work, "rootfs"))
 
 def get_vendor_type(args):
     vndk_str = helpers.props.host_get(args, "ro.vndk.version")
@@ -133,53 +136,37 @@ def setup_config(args):
     return True
 
 def init(args):
-    if is_initialized(args) and not args.force:
-        logging.info("Already initialized")
-
-    if not setup_config(args):
-        return
-
-    status = "STOPPED"
     session = None
-    if os.path.exists(tools.config.defaults["lxc"] + "/waydroid"):
-        status = helpers.lxc.status(args)
-    if status != "STOPPED":
-        if "running_init_in_service" in args:
-            session = args.session
-            tools.actions.container_manager.stop(args, False)
+    container = None
+    with image_lock(exclusive=True):
+        if is_initialized(args) and not args.force:
+            logging.info("Already initialized")
+
+        if not setup_config(args):
+            return
+
+        container, session = tools.actions.container_manager.stop_for_maintenance(args)
+        if args.images_path not in tools.config.defaults["preinstalled_images_paths"]:
+            helpers.images.get(args)
         else:
-            logging.info("Stopping container")
-            try:
-                container = tools.helpers.ipc.DBusContainerService()
-                session = container.GetSession()
-                container.Stop(False)
-            except Exception as e:
-                logging.debug(e)
-                tools.actions.container_manager.stop(args, False)
-    if args.images_path not in tools.config.defaults["preinstalled_images_paths"]:
-        helpers.images.get(args)
-    else:
-        helpers.images.remove_overlay(args)
-    if not os.path.isdir(tools.config.defaults["rootfs"]):
-        os.mkdir(tools.config.defaults["rootfs"])
-    if not os.path.isdir(tools.config.defaults["overlay"]):
-        os.mkdir(tools.config.defaults["overlay"])
-        os.mkdir(tools.config.defaults["overlay"]+"/vendor")
-    if not os.path.isdir(tools.config.defaults["overlay_rw"]):
-        os.mkdir(tools.config.defaults["overlay_rw"])
-        os.mkdir(tools.config.defaults["overlay_rw"]+"/system")
-        os.mkdir(tools.config.defaults["overlay_rw"]+"/vendor")
-    helpers.drivers.probeAshmemDriver(args)
-    helpers.lxc.setup_host_perms(args)
-    helpers.lxc.set_lxc_config(args)
-    helpers.lxc.make_base_props(args)
-    if status != "STOPPED":
+            helpers.images.remove_overlay(args)
+        if not os.path.isdir(tools.config.defaults["rootfs"]):
+            os.mkdir(tools.config.defaults["rootfs"])
+        if not os.path.isdir(tools.config.defaults["overlay"]):
+            os.mkdir(tools.config.defaults["overlay"])
+            os.mkdir(tools.config.defaults["overlay"]+"/vendor")
+        if not os.path.isdir(tools.config.defaults["overlay_rw"]):
+            os.mkdir(tools.config.defaults["overlay_rw"])
+            os.mkdir(tools.config.defaults["overlay_rw"]+"/system")
+            os.mkdir(tools.config.defaults["overlay_rw"]+"/vendor")
+        helpers.drivers.probeAshmemDriver(args)
+        helpers.lxc.setup_host_perms(args)
+        helpers.lxc.set_lxc_config(args)
+        helpers.lxc.make_base_props(args)
+    if container is not None and session:
         try:
-            if "running_init_in_service" in args:
-                tools.actions.container_manager.do_start(args, session)
-            else:
-                logging.info("Starting container")
-                container.Start(session)
+            logging.info("Starting container")
+            container.Start(session, timeout=120)
         except Exception as e:
             logging.debug(e)
             logging.error("Failed to restart container. Please do so manually.")
@@ -284,11 +271,13 @@ def remote_init_server(_args, dbus_obj, params):
     args.system_channel = params["system_channel"]
     args.vendor_channel = params["vendor_channel"]
     args.system_type = params["system_type"]
-    args.running_init_in_service = True
 
-    parent_conn, child_conn = multiprocessing.Pipe(False)
-    p = multiprocessing.Process(target=remote_init_proc_entry, args=(args, child_conn,), daemon=True)
+    # Spawn a fresh process so the worker does not inherit the parent's SystemBus connection.
+    ctx = multiprocessing.get_context("spawn")
+    parent_conn, child_conn = ctx.Pipe(False)
+    p = ctx.Process(target=remote_init_proc_entry, args=(args, child_conn,), daemon=True)
     p.start()
+    child_conn.close()
 
     def monitor_init(p, pipe):
         try:

@@ -8,6 +8,21 @@ except ImportError:
     argcomplete = False
 
 import tools.config
+from tools.config.instance import instance_name
+
+
+def _cli_instance_name(value):
+    try:
+        return instance_name(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
+
+
+def _cli_named_instance(value):
+    name = _cli_instance_name(value)
+    if name == "default":
+        raise argparse.ArgumentTypeError("the default instance is managed by waydroid init")
+    return name
 
 """ This file is about parsing command line arguments passed to waydroid, as
     well as generating the help pages (waydroid -h). All this is done with
@@ -136,7 +151,22 @@ def arguments_bugreport(subparser):
     ret = subparser.add_parser("bugreport", help="create a bugreport archive interactively")
     return ret
 
-def arguments():
+def _instance_action_parser(name):
+    parser = argparse.ArgumentParser(prog=f"waydroid instance {name}")
+    sub = parser.add_subparsers(title="action", dest="action", required=True)
+    arguments_status(sub)
+    arguments_upgrade(sub)
+    arguments_session(sub)
+    arguments_app(sub)
+    arguments_prop(sub)
+    arguments_fullUI(sub)
+    arguments_shell(sub)
+    arguments_logcat(sub)
+    arguments_adb(sub)
+    return parser
+
+
+def arguments(argv=None):
     parser = argparse.ArgumentParser(prog="waydroid")
 
     # Other
@@ -163,6 +193,24 @@ def arguments():
     arguments_log(sub)
     arguments_init(sub)
     arguments_upgrade(sub)
+    instances = sub.add_parser(
+        "instance",
+        help="manage and run commands on Android instances",
+        usage="waydroid instance {list,create,remove,NAME} ...",
+        epilog=(
+            "instance management:\n"
+            "  waydroid instance list\n"
+            "  waydroid instance create NAME\n"
+            "  waydroid instance remove NAME\n\n"
+            "run a command for an instance:\n"
+            "  waydroid instance NAME {status,upgrade,session,app,prop,show-full-ui,shell,logcat,adb} ..."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    instances.add_argument("instance_target", metavar="{list,create,remove,NAME}",
+                           help="management subcommand or instance name")
+    instances.add_argument("instance_args", nargs=argparse.REMAINDER,
+                           help=argparse.SUPPRESS)
     arguments_session(sub)
     arguments_container(sub)
     arguments_app(sub)
@@ -178,5 +226,42 @@ def arguments():
         argcomplete.autocomplete(parser, always_complete_options="long")
 
     # Parse and extend arguments (also backup unmodified result from argparse)
-    args = parser.parse_args()
-    return args
+    args = parser.parse_args(argv)
+    args.instance = "default"
+    if args.action != "instance":
+        return args
+
+    target = args.instance_target
+    rest = args.instance_args
+    if target == "list":
+        subparser = argparse.ArgumentParser(
+            prog="waydroid instance list",
+            description="list your instances and their states",
+        )
+        subparser.parse_args(rest)
+        args.subaction = "list"
+        return args
+
+    if target in ("create", "remove"):
+        help_text = (
+            "create an empty instance" if target == "create"
+            else "delete a stopped instance and its Android data"
+        )
+        subparser = argparse.ArgumentParser(prog=f"waydroid instance {target}", description=help_text)
+        subparser.add_argument("name", type=_cli_named_instance, help="instance name")
+        parsed = subparser.parse_args(rest)
+        args.subaction = target
+        args.name = parsed.name
+        return args
+
+    try:
+        name = instance_name(target)
+    except ValueError as exc:
+        instances.error(f"invalid instance name {target!r}: {exc}")
+        raise SystemExit(2)
+
+    nested = _instance_action_parser(name).parse_args(rest)
+    for opt in ("log", "details_to_stdout", "verbose", "quiet"):
+        setattr(nested, opt, getattr(args, opt))
+    nested.instance = name
+    return nested

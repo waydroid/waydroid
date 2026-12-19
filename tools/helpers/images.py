@@ -81,6 +81,7 @@ def get(args):
             break
     remove_overlay(args)
 
+
 def validate(args, channel, f):
     # Verify that the zip comes from the channel
     cfg = tools.config.load(args)
@@ -121,10 +122,11 @@ def replace(args, system_zip, system_time, vendor_zip, vendor_time):
     remove_overlay(args)
 
 def remove_overlay(args):
-    if os.path.isdir(tools.config.defaults["overlay_rw"]):
-        shutil.rmtree(tools.config.defaults["overlay_rw"])
-    if os.path.isdir(tools.config.defaults["overlay_work"]):
-        shutil.rmtree(tools.config.defaults["overlay_work"])
+    for name in ("overlay_rw", "overlay_work"):
+        directory = os.path.join(args.work, name)
+        if os.path.isdir(directory):
+            shutil.rmtree(directory)
+
 
 def make_prop(args, cfg, full_props_path):
     if not os.path.isfile(args.work + "/waydroid_base.prop"):
@@ -154,51 +156,61 @@ def make_prop(args, cfg, full_props_path):
     if dpi != "0":
         props.append("ro.sf.lcd_density=" + dpi)
 
+    if args.instance.named:
+        props = [line for line in props if line.partition("=")[0] not in
+                 ("waydroid.system_ota", "waydroid.vendor_ota", "waydroid.updater.disabled")]
+        props.append("waydroid.updater.disabled=true")
     with open(full_props_path, "w") as f:
         for prop in props:
             f.write(prop + "\n")
     os.chmod(full_props_path, 0o644)
 
 def mount_rootfs(args, images_dir, session):
+    rootfs = os.path.join(args.work, "rootfs")
+    overlay = os.path.join(args.work, "overlay")
+    upper = os.path.join(args.work, "overlay_rw")
+    work = os.path.join(args.work, "overlay_work")
     cfg = tools.config.load(args)
     helpers.mount.mount(args, images_dir + "/system.img",
-                        tools.config.defaults["rootfs"], umount=True)
+                        rootfs, umount=True)
     if cfg["waydroid"]["mount_overlays"] == "True":
         try:
-            helpers.mount.mount_overlay(args, [tools.config.defaults["overlay"],
-                                               tools.config.defaults["rootfs"]],
-                                    tools.config.defaults["rootfs"],
-                                    upper_dir=tools.config.defaults["overlay_rw"] + "/system",
-                                    work_dir=tools.config.defaults["overlay_work"] + "/system")
+            helpers.mount.mount_overlay(args, [overlay,
+                                               rootfs],
+                                    rootfs,
+                                    upper_dir=upper + "/system",
+                                    work_dir=work + "/system")
         except RuntimeError:
+            if args.instance.named:
+                raise
             cfg["waydroid"]["mount_overlays"] = "False"
             tools.config.save(args, cfg)
             logging.warning("Mounting overlays failed. The feature has been disabled.")
 
     helpers.mount.mount(args, images_dir + "/vendor.img",
-                           tools.config.defaults["rootfs"] + "/vendor")
+                           rootfs + "/vendor")
     if cfg["waydroid"]["mount_overlays"] == "True":
-        helpers.mount.mount_overlay(args, [tools.config.defaults["overlay"] + "/vendor",
-                                           tools.config.defaults["rootfs"] + "/vendor"],
-                                    tools.config.defaults["rootfs"] + "/vendor",
-                                    upper_dir=tools.config.defaults["overlay_rw"] + "/vendor",
-                                    work_dir=tools.config.defaults["overlay_work"] + "/vendor")
+        helpers.mount.mount_overlay(args, [overlay + "/vendor",
+                                           rootfs + "/vendor"],
+                                    rootfs + "/vendor",
+                                    upper_dir=upper + "/vendor",
+                                    work_dir=work + "/vendor")
 
     for egl_path in ["/vendor/lib/egl", "/vendor/lib64/egl"]:
         if os.path.isdir(egl_path):
             helpers.mount.bind(
-                args, egl_path, tools.config.defaults["rootfs"] + egl_path)
+                args, egl_path, rootfs + egl_path)
     if helpers.mount.ismount("/odm"):
         helpers.mount.bind(
-            args, "/odm", tools.config.defaults["rootfs"] + "/odm_extra")
+            args, "/odm", rootfs + "/odm_extra")
     else:
         if os.path.isdir("/vendor/odm"):
             helpers.mount.bind(
-                args, "/vendor/odm", tools.config.defaults["rootfs"] + "/odm_extra")
+                args, "/vendor/odm", rootfs + "/odm_extra")
 
     make_prop(args, session, args.work + "/waydroid.prop")
     helpers.mount.bind_file(args, args.work + "/waydroid.prop",
-                            tools.config.defaults["rootfs"] + "/vendor/waydroid.prop")
+                            rootfs + "/vendor/waydroid.prop")
 
 def umount_rootfs(args):
-    helpers.mount.umount_all(args, tools.config.defaults["rootfs"])
+    helpers.mount.umount_all(args, os.path.join(args.work, "rootfs"))

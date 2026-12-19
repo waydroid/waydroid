@@ -296,11 +296,7 @@ class IPlatform:
         return None
 
 def get_service(args):
-    helpers.drivers.loadBinderNodes(args)
-    try:
-        serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER, args.SERVICE_MANAGER_PROTOCOL, args.BINDER_PROTOCOL)
-    except TypeError:
-        serviceManager = gbinder.ServiceManager("/dev/" + args.BINDER_DRIVER)
+    serviceManager = helpers.drivers.service_manager(args)
 
     if not serviceManager.is_present():
         logging.info("Waiting for binder Service Manager...")

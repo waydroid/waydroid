@@ -1,5 +1,6 @@
 # Copyright 2021 Erfan Abdi
 # SPDX-License-Identifier: GPL-3.0-or-later
+from contextlib import ExitStack
 import logging
 import os
 import signal
@@ -21,26 +22,32 @@ class DbusSessionManager(dbus.service.Object):
 
     @dbus.service.method("id.waydro.SessionManager", in_signature='', out_signature='')
     def Stop(self):
-        do_stop(self.args, self.looper)
-        stop_container(quit_session=False)
+        stop_container(self.args, quit_session=False)
+        self.looper.quit()
 
 def handle_disconnect(args, looper):
-    do_stop(args, looper)
-    stop_container(quit_session=False)
+    looper.quit()
+    stop_container(args, quit_session=False)
 
-def service(args, looper):
+def service(args, looper, session, unlocked_cb):
     bus = dbus.SessionBus()
     bus.set_exit_on_disconnect(False)
     bus.add_signal_receiver(lambda: handle_disconnect(args, looper),
                             signal_name='Disconnected',
                             dbus_interface='org.freedesktop.DBus.Local')
-    _session_manager = DbusSessionManager(looper, dbus.SessionBus(), '/SessionManager', args)
-    looper.run()
+    with ExitStack() as resources:
+        session_manager = DbusSessionManager(looper, bus, '/SessionManager', args)
+        resources.callback(session_manager.remove_from_connection)
+        bus_name = dbus.service.BusName(args.instance.session_bus, bus, do_not_queue=True)
+        resources.callback(bus_name.get_name)
+        services.user_manager.start(args, session, unlocked_cb, resources)
+        services.clipboard_manager.start(args, resources)
+        if not args.instance.named:
+            services.notification_manager.start(args, session, resources)
+        looper.run()
 
 def start(args, unlocked_cb=None, background=True):
-    try:
-        _name = dbus.service.BusName("id.waydro.Session", dbus.SessionBus(), do_not_queue=True)
-    except dbus.exceptions.NameExistsException:
+    if dbus.SessionBus().name_has_owner(args.instance.session_bus):
         logging.error("Session is already running")
         if unlocked_cb:
             unlocked_cb()
@@ -66,9 +73,13 @@ def start(args, unlocked_cb=None, background=True):
         logging.error(f"Wayland socket '{wayland_socket_path}' doesn't exist; are you running a Wayland compositor?")
         sys.exit(1)
 
-    waydroid_data = session["waydroid_data"]
-    if not os.path.isdir(waydroid_data):
-        os.makedirs(waydroid_data)
+    if not args.instance.named:
+        waydroid_data = session["waydroid_data"]
+        if not os.path.isdir(waydroid_data):
+            os.makedirs(waydroid_data)
+    else:
+        session["waydroid_data"] = args.instance.data_path(session["xdg_data_home"])
+        session["waydroid_user_state"] = os.path.dirname(session["waydroid_data"])
 
     dpi = tools.helpers.props.host_get(args, "ro.sf.lcd_density")
     if dpi == "":
@@ -84,18 +95,20 @@ def start(args, unlocked_cb=None, background=True):
     mainloop = GLib.MainLoop()
 
     def sigint_handler(data):
-        do_stop(args, mainloop)
-        stop_container(quit_session=False)
+        mainloop.quit()
+        stop_container(args, quit_session=False)
+        return GLib.SOURCE_REMOVE
 
     def sigusr_handler(data):
-        do_stop(args, mainloop)
+        mainloop.quit()
+        return GLib.SOURCE_REMOVE
 
     GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGHUP, sigint_handler, None)
     GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGINT, sigint_handler, None)
     GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGTERM, sigint_handler, None)
     GLib.unix_signal_add(GLib.PRIORITY_HIGH, signal.SIGUSR1, sigusr_handler, None)
     try:
-        tools.helpers.ipc.DBusContainerService().Start(session)
+        tools.helpers.ipc.DBusContainerService(instance=args.instance).Start(session, timeout=120)
     except dbus.DBusException as e:
         logging.debug(e)
         if e.get_dbus_name().startswith("org.freedesktop.DBus.Python"):
@@ -104,25 +117,16 @@ def start(args, unlocked_cb=None, background=True):
             logging.error("WayDroid container is not listening")
         sys.exit(0)
 
-    services.user_manager.start(args, session, unlocked_cb)
-    services.clipboard_manager.start(args)
-    services.notification_manager.start(args, session)
-    service(args, mainloop)
-
-def do_stop(args, looper):
-    services.user_manager.stop(args)
-    services.clipboard_manager.stop(args)
-    services.notification_manager.stop(args)
-    looper.quit()
+    service(args, mainloop, session, unlocked_cb)
 
 def stop(args):
     try:
-        tools.helpers.ipc.DBusSessionService().Stop()
+        tools.helpers.ipc.DBusSessionService(instance=args.instance).Stop()
     except dbus.DBusException:
-        stop_container(quit_session=True)
+        stop_container(args, quit_session=True)
 
-def stop_container(quit_session):
+def stop_container(args, quit_session):
     try:
-        tools.helpers.ipc.DBusContainerService().Stop(quit_session)
+        tools.helpers.ipc.DBusContainerService(instance=args.instance).Stop(quit_session)
     except dbus.DBusException:
         pass
