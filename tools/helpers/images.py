@@ -1,6 +1,7 @@
 # Copyright 2021 Erfan Abdi
 # SPDX-License-Identifier: GPL-3.0-or-later
 import logging
+import re
 import zipfile
 import json
 import hashlib
@@ -22,64 +23,65 @@ def sha256sum(f):
     return h.hexdigest()
 
 
+def _select_update(kind, url, installed):
+    status, body = helpers.http.retrieve(url)
+    if status != 200:
+        raise ValueError(f"Failed to get {kind} OTA channel: {url}, error: {status}")
+
+    try:
+        manifest = json.loads(body.decode('utf8'))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"Invalid JSON on {kind} OTA channel: {url}") from exc
+
+    if not isinstance(manifest, dict) or not isinstance(manifest.get('response'), list):
+        raise ValueError(f"Expected a response list on {kind} OTA channel: {url}")
+    if not manifest['response']:
+        raise ValueError(f"No images found on {kind} channel")
+
+    for index, build in enumerate(manifest['response']):
+        source = f"{kind} OTA entry {index} ({url})"
+        if not isinstance(build, dict):
+            raise ValueError(f"Expected an object for {source}")
+        if type(build.get('datetime')) is not int:
+            raise ValueError(f"Invalid datetime in {source}")
+        if build['datetime'] <= installed:
+            continue
+
+        for field in ('url', 'filename', 'id'):
+            if not isinstance(build.get(field), str) or not build[field].strip():
+                raise ValueError(f"Invalid {field} in {source}")
+        if not re.fullmatch('[0-9a-f]{64}', build['id']):
+            raise ValueError(f"Invalid SHA-256 id in {source}")
+        return build
+    return None
+
+
 def get(args):
     cfg = tools.config.load(args)
-    system_ota = cfg["waydroid"]["system_ota"]
-    system_request = helpers.http.retrieve(system_ota)
-    if system_request[0] != 200:
-        raise ValueError(
-            "Failed to get system OTA channel: {}, error: {}".format(args.system_ota, system_request[0]))
-    system_responses = json.loads(system_request[1].decode('utf8'))["response"]
-    if len(system_responses) < 1:
-        raise ValueError("No images found on system channel")
+    settings = cfg['waydroid']
+    # Check both channels before extracting or recording either image.
+    updates = []
+    for kind in ('system', 'vendor'):
+        build = _select_update(kind, settings[kind + '_ota'], int(settings[kind + '_datetime']))
+        if build is not None:
+            updates.append((kind, build))
 
-    for system_response in system_responses:
-        if system_response['datetime'] > int(cfg["waydroid"]["system_datetime"]):
-            images_zip = helpers.http.download(
-                args, system_response['url'], system_response['filename'], cache=False)
-            logging.info("Validating system image")
-            with open(images_zip, 'rb') as f:
-                if sha256sum(f) != system_response['id']:
-                    with suppress(OSError):
-                        os.remove(images_zip)
-                    raise ValueError("Downloaded system image hash doesn't match, expected: {}".format(
-                        system_response['id']))
-                logging.info("Extracting to " + args.images_path)
-                with zipfile.ZipFile(f, 'r') as zip_ref:
-                    zip_ref.extractall(args.images_path)
-            cfg["waydroid"]["system_datetime"] = str(system_response['datetime'])
-            tools.config.save(args, cfg)
-            os.remove(images_zip)
-            break
-
-    vendor_ota = cfg["waydroid"]["vendor_ota"]
-    vendor_request = helpers.http.retrieve(vendor_ota)
-    if vendor_request[0] != 200:
-        raise ValueError(
-            "Failed to get vendor OTA channel: {}, error: {}".format(vendor_ota, vendor_request[0]))
-    vendor_responses = json.loads(vendor_request[1].decode('utf8'))["response"]
-    if len(vendor_responses) < 1:
-        raise ValueError("No images found on vendor channel")
-
-    for vendor_response in vendor_responses:
-        if vendor_response['datetime'] > int(cfg["waydroid"]["vendor_datetime"]):
-            images_zip = helpers.http.download(
-                args, vendor_response['url'], vendor_response['filename'], cache=False)
-            logging.info("Validating vendor image")
-            with open(images_zip, 'rb') as f:
-                if sha256sum(f) != vendor_response['id']:
-                    with suppress(OSError):
-                        os.remove(images_zip)
-                    raise ValueError("Downloaded vendor image hash doesn't match, expected: {}".format(
-                        vendor_response['id']))
-                logging.info("Extracting to " + args.images_path)
-                with zipfile.ZipFile(f, 'r') as zip_ref:
-                    zip_ref.extractall(args.images_path)
-            cfg["waydroid"]["vendor_datetime"] = str(vendor_response['datetime'])
-            tools.config.save(args, cfg)
-            os.remove(images_zip)
-            break
+    for kind, build in updates:
+        images_zip = helpers.http.download(args, build['url'], build['filename'], cache=False)
+        logging.info(f"Validating {kind} image")
+        with open(images_zip, 'rb') as f:
+            if sha256sum(f) != build['id']:
+                with suppress(OSError):
+                    os.remove(images_zip)
+                raise ValueError(f"Downloaded {kind} image hash doesn't match, expected: {build['id']}")
+            logging.info("Extracting to " + args.images_path)
+            with zipfile.ZipFile(f, 'r') as zip_ref:
+                zip_ref.extractall(args.images_path)
+        settings[kind + '_datetime'] = str(build['datetime'])
+        tools.config.save(args, cfg)
+        os.remove(images_zip)
     remove_overlay(args)
+
 
 def validate(args, channel, f):
     # Verify that the zip comes from the channel
