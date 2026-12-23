@@ -20,3 +20,6 @@ keyctl errno 0
 request_key errno 0
 swapoff errno 0
 swapon errno 0
+# EXT4_IOC_SHUTDOWN and F2FS_IOC_SHUTDOWN stop the whole filesystem, and /data
+# is a bind mount of a host directory
+ioctl errno 0 [1,0x8004587d,&=,0xffffffff]
