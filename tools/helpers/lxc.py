@@ -8,6 +8,7 @@ import shutil
 import signal
 import stat
 import sys
+import threading
 import time
 import platform
 import gbinder
@@ -41,20 +42,35 @@ def create_controller_nodes(args):
 
     Android only creates input device nodes from uevents received inside the
     container, so controllers that were already connected are never seen.
-    The nodes have to be added once Android's input stack is up; creating them
-    at container startup makes the virtual keyboard and mouse stop working.
+    /dev/input must not exist when init starts, or init blocks opening the
+    input pipes. Wait for hwcomposer to create them, retrying because the
+    container cannot be attached to right away.
     """
-    for node in get_controller_event_nodes():
+    mknods = []
+    for node in sorted(get_controller_event_nodes()):
         try:
             st = os.stat(node)
         except OSError:
             continue
-        command = ["lxc-attach", "-P", tools.config.defaults["lxc"],
-                   "-n", "waydroid", "--clear-env", "--",
-                   "/system/bin/sh", "-c",
-                   "mkdir -p /dev/input && /system/bin/mknod -m 666 /dev/input/{} c {} {}".format(
-                       os.path.basename(node), os.major(st.st_rdev), os.minor(st.st_rdev))]
-        tools.helpers.run.user(args, command, check=False)
+        path = "/dev/input/" + os.path.basename(node)
+        mknods.append("[ -c {0} ] || mknod -m 666 {0} c {1} {2}".format(
+            path, os.major(st.st_rdev), os.minor(st.st_rdev)))
+    if not mknods:
+        return
+    script = " && ".join(["set -- /dev/input/wl_*", '[ -p "$1" ]'] +
+                         ["{{ {}; }}".format(mknod) for mknod in mknods])
+    command = ["lxc-attach", "-P", tools.config.defaults["lxc"],
+               "-n", "waydroid", "--clear-env", "--",
+               "/system/bin/sh", "-c", script]
+
+    def add_nodes():
+        for _ in range(60):
+            if tools.helpers.run.user(args, command, check=False) == 0:
+                return
+            time.sleep(1)
+        logging.warning("Failed to add controllers to the container")
+
+    threading.Thread(target=add_nodes).start()
 
 def add_node_entry(nodes, src, dist, mnt_type, options, check):
     if check and not os.path.exists(src):
@@ -455,6 +471,7 @@ def start(args):
                "-F", "-n", "waydroid", "--", "/init"]
     tools.helpers.run.user(args, command, output="background")
     wait_for_running(args)
+    create_controller_nodes(args)
     # Workaround lxc-start changing stdout/stderr permissions to 700
     with suppress(OSError):
         os.chmod(args.log, 0o666)
